@@ -1,0 +1,503 @@
+--// Sodium hub trident survival by lira got 
+if not game:IsLoaded() then 
+    local loading_start = tick()
+    repeat task.wait() until game:IsLoaded() or (tick() - loading_start > 30)
+end
+
+local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
+
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local workspace = game:GetService("Workspace")
+local Debris = game:GetService("Debris")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+local Lighting = game:GetService("Lighting")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+
+
+local RainbowColor = Color3.new(1, 1, 1)
+local RainbowThread = task.spawn(function()
+    while true do
+        for i = 0, 1, 0.0015 do
+            RainbowColor = Color3.fromHSV(i, 0.85, 1)
+            task.wait()
+        end
+    end
+end)
+
+
+local Classes = nil
+local Init_Attempt = 0
+local Init_Max_Attempts = 100
+
+repeat
+    local success, result = pcall(function()
+        return getrenv()._G.classes
+    end)
+    if success and result then
+        Classes = result
+    end
+    task.wait(0.25)
+    Init_Attempt = Init_Attempt + 1
+until Classes or (Init_Attempt >= Init_Max_Attempts)
+
+if not Classes then
+    warn("SODIUM WORKING")
+    return
+end
+
+
+local CameraClient = Classes.Camera
+local FPSClient = Classes.FPS
+local EntityMap = Classes.Player.EntityMap
+local OriginalIsGrounded = Classes.Character.IsGrounded
+
+
+local sodium_cfg = {
+    Combat = {
+        SilentAim = false,
+        FOV_Visible = true,
+        FOV_Rainbow = true,
+        BaseRadius = 150,
+        CurrentFOVRadius = 150,
+        HitChance = 100,
+        JumpShoot = false,
+        
+     
+        HeadSizeEnabled = false,
+        HB_X = 10,
+        HB_Y = 10,
+        HB_Z = 10,
+        HeadTransparency = 0.5
+    },
+    Visuals = {
+        Master = false,
+        Boxes = false,
+        Names = false,
+        Dist = false,
+        Weapon = false,
+        SleeperCheck = true,
+        Color = Color3.fromRGB(255, 255, 255)
+    },
+    Tracers = {
+        Enabled = false,
+        Rainbow = true,
+        Width = 0.2,
+        Height = 0.2,
+        Transparency = 0.3,
+        Lifetime = 3.5, 
+        Color = Color3.fromRGB(0, 255, 255)
+    }
+}
+
+
+local FOV_Circle = Drawing.new("Circle")
+FOV_Circle.Thickness = 1.5
+FOV_Circle.NumSides = 100
+FOV_Circle.Filled = false
+FOV_Circle.Transparency = 1
+FOV_Circle.Visible = false
+
+local PredictionMarker = Drawing.new("Square")
+PredictionMarker.Size = Vector2.new(7, 7)
+PredictionMarker.Filled = true
+PredictionMarker.Thickness = 1
+PredictionMarker.Visible = false
+PredictionMarker.ZIndex = 1001
+
+local SnapLine = Drawing.new("Line")
+SnapLine.Thickness = 1.2
+SnapLine.Transparency = 0.8
+SnapLine.Visible = false
+
+
+local ESP_Registry = {}
+local Hitbox_Original_Data = {}
+local FONT_PRIMARY = Drawing.Fonts.Monospace
+
+local VALID_GUNS = {
+    "AR15", "C9", "Crossbow", "Bow", "EnergyRifle", "GaussRifle",
+    "HMAR", "KABAR", "LeverActionRifle", "M4A1", "Magnum", "PipePistol",
+    "PipeSMG", "PumpShotgun", "SCAR", "SVD", "USP9", "UZI", "Blunderbuss"
+}
+
+--im pasted esp sorry((
+local WEAPON_SENSORS = {
+    AR15 = {"Barrel", "Mag", "Bolt", "Rails"},
+    C9 = {"UpperSlide", "LowerSlide", "Mag"},
+    Bow = {"String", "Arrow", "Fabric"},
+    M4A1 = {"Grip", "Bolt", "Mag"},
+    SCAR = {"ShoulderPad", "Rails", "Stock"},
+    SVD = {"Magazine", "Wood", "Metal2"},
+    PipePistol = {"Bolt", "Mag", "Muzzle"}
+}
+
+local function GetEntityHeldWeapon(model)
+    local handModel = model:FindFirstChild("HandModel")
+    if not handModel then return "UNARMED" end
+    
+    for weaponName, sensorList in pairs(WEAPON_SENSORS) do
+        local matches = 0
+        for _, sensorName in ipairs(sensorList) do
+            if handModel:FindFirstChild(sensorName, true) then
+                matches = matches + 1
+            end
+        end
+        if matches >= 1 then return weaponName end
+    end
+    
+    local genericMesh = handModel:FindFirstChildOfClass("MeshPart") or handModel:FindFirstChildOfClass("Part")
+    return genericMesh and genericMesh.Name:upper() or "ITEM"
+end
+
+
+local function CalculateBallistics(targetPos, targetVel, camPos, projSpeed, projDrop)
+    local distance = (targetPos - camPos).Magnitude
+    local timeToTarget = distance / projSpeed
+
+
+    local adjustedHorizontal = Vector3.new(targetVel.X, 0, targetVel.Z) * 7
+    local adjustedVertical = Vector3.new(0, targetVel.Y, 0) * 2
+    
+    local predictedWorldPos = targetPos + ((adjustedHorizontal + adjustedVertical) * timeToTarget)
+
+
+    local verticalDrop = -projDrop ^ (timeToTarget * projDrop) + 1
+    local finalAimPosition = predictedWorldPos - Vector3.new(0, verticalDrop, 0)
+
+    return finalAimPosition, timeToTarget
+end
+
+local function GetOptimalTarget()
+    local bestTarget, bestVelocity, minMagnitude = nil, nil, sodium_cfg.Combat.CurrentFOVRadius
+    local viewportCenter = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+
+    for entityIndex, entityData in next, EntityMap do
+        local model = entityData.model
+        if model and model:FindFirstChild("HumanoidRootPart") and not entityData.sleeping then
+            local head = model:FindFirstChild("Head")
+            if head then
+                local screenPosition, isOnScreen = Camera:WorldToViewportPoint(head.Position)
+                if isOnScreen then
+                    local mouseDistance = (Vector2.new(screenPosition.X, screenPosition.Y) - viewportCenter).Magnitude
+                    if mouseDistance < minMagnitude then
+                        minMagnitude = mouseDistance
+                        bestTarget = model
+                        bestVelocity = entityData.velocityVector
+                    end
+                end
+            end
+        end
+    end
+    return bestTarget, bestVelocity
+end
+
+
+local function SpawnSegmentedTracer(startPoint, endPoint)
+    local displacement = (startPoint - endPoint)
+    local mag = displacement.Magnitude
+    if mag < 0.4 then return end
+
+    local tracerNode = Instance.new("Part")
+    tracerNode.Name = "sodium_node_" .. tick()
+    tracerNode.Anchored = true
+    tracerNode.CanCollide = false
+    tracerNode.CanQuery = false
+    tracerNode.CanTouch = false
+    tracerNode.Material = Enum.Material.Neon
+    
+
+    tracerNode.Size = Vector3.new(sodium_cfg.Tracers.Width, sodium_cfg.Tracers.Height, mag)
+    tracerNode.CFrame = CFrame.new(startPoint:Lerp(endPoint, 0.5), endPoint)
+    tracerNode.Parent = workspace
+
+    task.spawn(function()
+        local birth = tick()
+        local ttl = sodium_cfg.Tracers.Lifetime
+        
+        while (tick() - birth) < ttl do
+            local lifeRatio = (tick() - birth) / ttl
+            tracerNode.Transparency = sodium_cfg.Tracers.Transparency + (lifeRatio * (1 - sodium_cfg.Tracers.Transparency))
+            
+            if sodium_cfg.Tracers.Rainbow then
+                tracerNode.Color = RainbowColor
+            else
+                tracerNode.Color = sodium_cfg.Tracers.Color
+            end
+            RunService.RenderStepped:Wait()
+        end
+        tracerNode:Destroy()
+    end)
+end
+
+workspace.DescendantAdded:Connect(function(object)
+    if sodium_cfg.Tracers.Enabled and object.Name == "Bullet" then
+        local lastPosition = Camera.CFrame.Position
+        local traceConnection
+        
+        traceConnection = RunService.RenderStepped:Connect(function()
+            if not object or not object.Parent then 
+                traceConnection:Disconnect() 
+                return 
+            end
+            
+            local currentPos = object.Position
+            if (lastPosition - currentPos).Magnitude > 0.6 then
+                SpawnSegmentedTracer(lastPosition, currentPos)
+                lastPosition = currentPos
+            end
+        end)
+    end
+end)
+
+
+local function ExecuteHitboxRegistry(targetModel)
+    local targetHead = targetModel:FindFirstChild("Head")
+    if targetHead and targetHead:IsA("BasePart") then
+        if sodium_cfg.Combat.HeadSizeEnabled then
+            
+            if not Hitbox_Original_Data[targetHead] then
+                Hitbox_Original_Data[targetHead] = {
+                    Size = targetHead.Size, 
+                    Transparency = targetHead.Transparency
+                }
+            end
+            
+            targetHead.Size = Vector3.new(sodium_cfg.Combat.HB_X, sodium_cfg.Combat.HB_Y, sodium_cfg.Combat.HB_Z)
+            targetHead.Transparency = sodium_cfg.Combat.HeadTransparency
+            targetHead.CanCollide = false
+        elseif Hitbox_Original_Data[targetHead] then
+           
+            targetHead.Size = Hitbox_Original_Data[targetHead].Size
+            targetHead.Transparency = Hitbox_Original_Data[targetHead].Transparency
+            targetHead.CanCollide = true
+            Hitbox_Original_Data[targetHead] = nil
+        end
+    end
+end
+
+local Hitbox_Process_Counter = 0
+RunService.RenderStepped:Connect(function()
+    Hitbox_Process_Counter = Hitbox_Process_Counter + 1
+    if 2 <= Hitbox_Process_Counter then
+        Hitbox_Process_Counter = 0
+        for _, entityModel in pairs(workspace:GetChildren()) do
+            if entityModel:IsA("Model") and entityModel ~= LocalPlayer.Character and entityModel:FindFirstChild("HumanoidRootPart") then
+                ExecuteHitboxRegistry(entityModel)
+            end
+        end
+    end
+end)
+
+
+local oldCFrameHook = CameraClient.GetCFrame
+CameraClient.GetCFrame = function(...)
+    if sodium_cfg.Combat.SilentAim then
+        local aimTarget, targetVel = GetOptimalTarget()
+        local currentItem = FPSClient.GetEquippedItem()
+        
+        if aimTarget and currentItem and table.find(VALID_GUNS, currentItem.type) then
+            local ballisticData = Classes[currentItem.type]
+            if ballisticData then
+                local finalAimPos, _ = CalculateBallistics(
+                    aimTarget.Head.Position, 
+                    targetVel, 
+                    Camera.CFrame.Position, 
+                    ballisticData.ProjectileSpeed, 
+                    ballisticData.ProjectileDrop
+                )
+                return CFrame.new(Camera.CFrame.Position, finalAimPos)
+            end
+        end
+    end
+    return oldCFrameHook(...)
+end
+
+
+local function HardMemoryCleanup(targetModel)
+    if ESP_Registry[targetModel] then
+        for _, drawingObject in pairs(ESP_Registry[targetModel].Drawings) do 
+            drawingObject.Visible = false
+            drawingObject:Remove() 
+        end
+        ESP_Registry[targetModel] = nil
+    end
+end
+
+local function CreateESP(targetModel)
+    local esp_container = { 
+        Drawings = {}, 
+        Box = Drawing.new("Square"), 
+        Name = Drawing.new("Text"), 
+        Dist = Drawing.new("Text"), 
+        Weapon = Drawing.new("Text")
+    }
+    
+    esp_container.Box.Thickness = 1.1
+    esp_container.Box.Filled = false
+    table.insert(esp_container.Drawings, esp_container.Box)
+    
+    for _, textLabel in pairs({esp_container.Name, esp_container.Dist, esp_container.Weapon}) do
+        textLabel.Size = 13
+        textLabel.Center = true
+        textLabel.Outline = false
+        textLabel.Font = FONT_PRIMARY
+        table.insert(esp_container.Drawings, textLabel)
+    end
+    
+    ESP_Registry[targetModel] = esp_container
+end
+
+
+RunService.RenderStepped:Connect(function()
+   
+    sodium_cfg.Combat.CurrentFOVRadius = sodium_cfg.Combat.BaseRadius * (math.tan(math.rad(50)) / math.tan(math.rad(Camera.FieldOfView))) ^ 0.35
+    
+    FOV_Circle.Visible = sodium_cfg.Combat.FOV_Visible
+    FOV_Circle.Radius = sodium_cfg.Combat.CurrentFOVRadius
+    FOV_Circle.Position = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+    FOV_Circle.Color = sodium_cfg.Combat.FOV_Rainbow and RainbowColor or Color3.new(1, 1, 1)
+
+   
+    local visualTarget, visualVel = GetOptimalTarget()
+    if visualTarget and sodium_cfg.Combat.SilentAim then
+        local currentGun = FPSClient.GetEquippedItem()
+        if currentGun and Classes[currentGun.type] then
+            local stats = Classes[currentGun.type]
+            local visualAimPos, _ = CalculateBallistics(visualTarget.Head.Position, visualVel, Camera.CFrame.Position, stats.ProjectileSpeed, stats.ProjectileDrop)
+            local screenAimPos, isOnScreen = Camera:WorldToViewportPoint(visualAimPos)
+            if isOnScreen then
+                PredictionMarker.Visible = true
+                PredictionMarker.Position = Vector2.new(screenAimPos.X - 3.5, screenAimPos.Y - 3.5)
+                PredictionMarker.Color = RainbowColor
+                
+                SnapLine.Visible = true
+                SnapLine.From = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+                SnapLine.To = Vector2.new(screenAimPos.X, screenAimPos.Y)
+                SnapLine.Color = RainbowColor
+            else 
+                PredictionMarker.Visible = false; SnapLine.Visible = false 
+            end
+        else PredictionMarker.Visible = false; SnapLine.Visible = false end
+    else PredictionMarker.Visible = false; SnapLine.Visible = false end
+
+   
+    if not sodium_cfg.Visuals.Master then
+        for deadModel, _ in pairs(ESP_Registry) do HardMemoryCleanup(deadModel) end
+        return
+    end
+
+    local currentFrameValidModels = {}
+    for _, entityData in next, EntityMap do
+        local entityModel = entityData.model
+       
+        if entityModel and entityModel.Parent and not entityData.sleeping then
+            currentFrameValidModels[entityModel] = true
+            if not ESP_Registry[entityModel] then CreateESP(entityModel) end
+            
+            local dataESP = ESP_Registry[entityModel]
+            local rootPart = entityModel:FindFirstChild("HumanoidRootPart")
+            if rootPart then
+                local sPos, onScreen = Camera:WorldToViewportPoint(rootPart.Position)
+                if onScreen then
+                    local espColor = sodium_cfg.Visuals.Color
+                    local unitDist = (rootPart.Position - Camera.CFrame.Position).Magnitude
+                    local depthFactor = 1 / (sPos.Z * math.tan(math.rad(Camera.FieldOfView * 0.5)) * 2) * 100
+                    local w, h = 42 * depthFactor, 64 * depthFactor
+
+                   
+                    dataESP.Box.Visible = sodium_cfg.Visuals.Boxes
+                    dataESP.Box.Size = Vector2.new(w, h)
+                    dataESP.Box.Position = Vector2.new(sPos.X - w/2, sPos.Y - h/2)
+                    dataESP.Box.Color = espColor
+                    
+                    dataESP.Name.Visible = sodium_cfg.Visuals.Names
+                    dataESP.Name.Text = entityModel.Name:upper()
+                    dataESP.Name.Position = Vector2.new(sPos.X, sPos.Y - h/2 - 16)
+                    dataESP.Name.Color = espColor
+                    
+                    dataESP.Dist.Visible = sodium_cfg.Visuals.Dist
+                    dataESP.Dist.Text = math.floor(unitDist) .. "M"
+                    dataESP.Dist.Position = Vector2.new(sPos.X, sPos.Y + h/2 + 2)
+                    dataESP.Dist.Color = Color3.new(1, 1, 1)
+
+                    dataESP.Weapon.Visible = sodium_cfg.Visuals.Weapon
+                    dataESP.Weapon.Text = GetEntityHeldWeapon(entityModel)
+                    dataESP.Weapon.Position = Vector2.new(sPos.X, sPos.Y + h/2 + 15)
+                    dataESP.Weapon.Color = RainbowColor
+                else 
+                    for _, dObj in pairs(dataESP.Drawings) do dObj.Visible = false end 
+                end
+            end
+        end
+    end
+
+    for activeModel, _ in pairs(ESP_Registry) do
+        if not currentFrameValidModels[activeModel] then
+            HardMemoryCleanup(activeModel)
+        end
+    end
+end)
+
+
+local Window = Rayfield:CreateWindow({
+    Name = "sodium.hub | TRIDENT SURVIVAL",
+    LoadingTitle = "sodium.hub finaly script TS",
+    Theme = "AmberGlow",
+    ConfigurationSaving = { Enabled = false }
+})
+
+local CombatTab = Window:CreateTab("Combat")
+local VisualsTab = Window:CreateTab("Visuals")
+
+CombatTab:CreateSection("Silent aim yoyo")
+CombatTab:CreateToggle({Name = "Silent Aim ", CurrentValue = false, Callback = function(v) sodium_cfg.Combat.SilentAim = v end})
+CombatTab:CreateSlider({Name = "FOV Radius", Range = {10, 800}, Increment = 5, CurrentValue = 150, Callback = function(v) sodium_cfg.Combat.BaseRadius = v end})
+CombatTab:CreateToggle({Name = "Rainbow FOV", CurrentValue = true, Callback = function(v) sodium_cfg.Combat.FOV_Rainbow = v end})
+
+CombatTab:CreateSection("Hitbox Expander")
+CombatTab:CreateToggle({
+    Name = "Enable hx (hitbox expander)", 
+    CurrentValue = false, 
+    Flag = "HeadToggle", 
+    Callback = function(v) 
+        sodium_cfg.Combat.HeadSizeEnabled = v
+        if not v then
+            for oldPart, oldData in pairs(Hitbox_Original_Data) do
+                if oldPart and oldPart.Parent then oldPart.Size = oldData.Size; oldPart.Transparency = oldData.Transparency end
+            end
+            Hitbox_Original_Data = {}
+        end
+    end
+})
+CombatTab:CreateSlider({Name = "Width (X)", Range = {1, 25}, Increment = 0.5, CurrentValue = 10, Callback = function(v) sodium_cfg.Combat.HB_X = v end})
+CombatTab:CreateSlider({Name = "Height (Y)", Range = {1, 25}, Increment = 0.5, CurrentValue = 10, Callback = function(v) sodium_cfg.Combat.HB_Y = v end})
+CombatTab:CreateSlider({Name = "Depth (Z)", Range = {1, 25}, Increment = 0.5, CurrentValue = 10, Callback = function(v) sodium_cfg.Combat.HB_Z = v end})
+CombatTab:CreateSlider({Name = "Hitbox Transparency", Range = {0, 1}, Increment = 0.1, CurrentValue = 0.5, Callback = function(v) sodium_cfg.Combat.HeadTransparency = v end})
+
+CombatTab:CreateSection("Bullet tracers (best)")
+CombatTab:CreateToggle({Name = "Enable bullet tracers", CurrentValue = false, Callback = function(v) sodium_cfg.Tracers.Enabled = v end})
+CombatTab:CreateSlider({Name = "Segment Width", Range = {0.1, 5}, Increment = 0.1, CurrentValue = 0.2, Callback = function(v) sodium_cfg.Tracers.Width = v end})
+CombatTab:CreateSlider({Name = "Segment Height", Range = {0.1, 5}, Increment = 0.1, CurrentValue = 0.2, Callback = function(v) sodium_cfg.Tracers.Height = v end})
+CombatTab:CreateSlider({Name = "Node LifeTime", Range = {0.5, 15}, Increment = 0.5, CurrentValue = 3.5, Callback = function(v) sodium_cfg.Tracers.Lifetime = v end})
+
+
+VisualsTab:CreateSection("ESP vkladka ")
+VisualsTab:CreateToggle({Name = "Enable ESP", CurrentValue = false, Callback = function(v) sodium_cfg.Visuals.Master = v end})
+VisualsTab:CreateToggle({Name = "Show Box ESP", Callback = function(v) sodium_cfg.Visuals.Boxes = v end})
+VisualsTab:CreateToggle({Name = "Show Names ESP", Callback = function(v) sodium_cfg.Visuals.Names = v end})
+VisualsTab:CreateToggle({Name = "Show Distance ESP", Callback = function(v) sodium_cfg.Visuals.Dist = v end})
+VisualsTab:CreateToggle({Name = "Show Weapon ESP", Callback = function(v) sodium_cfg.Visuals.Weapon = v end})
+
+
+Rayfield:Notify({
+    Title = "Sodium.hub trident survival load",
+    Content = "best mobile script yo",
+    Duration = 5
+})
